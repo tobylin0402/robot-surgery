@@ -1,0 +1,14 @@
+# 手術室器械與手部追蹤 YOLOv8 資料集設定檔
+path: C:/Users/user/.gemini/antigravity/scratch/surgical_gesture_voice_system/datasets/surgical_yolo_dataset
+train: images/train
+val: images/train
+
+nc: 7
+names:
+  0: surgical_hand
+  1: adson_forceps
+  2: surgical_scissors
+  3: scalpel_no3
+  4: kelly_hemostat
+  5: mayo_hegar_needle_holder
+  6: surgical_suture

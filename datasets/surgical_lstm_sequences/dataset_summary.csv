@@ -1,0 +1,8 @@
+﻿class_id,instrument_name,gesture_description,num_sequences,sequence_shape
+0,鑷子 (Adson Forceps),短促捏取、點放動作,300,"(15, 63)"
+1,手術剪 (Scissors),反覆開合剪切動作,300,"(15, 63)"
+2,手術刀 (#3 Scalpel),往下劃一刀切割動作,300,"(15, 63)"
+3,止血鉗 (Kelly Hemostat),反覆開闔捏夾動作,300,"(15, 63)"
+4,持針器 (Mayo-Hegar),手腕旋轉、扭動動作,300,"(15, 63)"
+5,縫線 (Suture),向後拉扯動作,300,"(15, 63)"
+6,等待手勢指令,無符合特徵之靜止/過渡動作,300,"(15, 63)"
