@@ -9,7 +9,12 @@
   左側：攝影機畫面（手部骨架、十字座標軸、掌心點、原點→掌心向量）
   右側：座標平面（-1 ~ 1 正規化座標、格線、象限、掌心移動軌跡）
   下方：左右手數值面板（像素座標、正規化座標、距離、角度、象限、移動方向、速度）
-  控制：掌心算法切換、平滑程度、鏡像、軌跡開關、清除軌跡
+  控制：掌心算法切換、平滑程度、鏡像、軌跡開關、清除軌跡、全螢幕
+
+自適應螢幕：
+  - 啟動時依螢幕解析度自動放大視窗（Windows 為最大化），字體依螢幕高度縮放
+  - 影像與座標平面會隨視窗大小即時縮放，並維持攝影機原始長寬比（不變形）
+  - F11 或「全螢幕」按鈕切換全螢幕；Esc 離開全螢幕
 
 座標定義：
   X = px - W/2   （向右為正）
@@ -46,9 +51,7 @@ except ImportError:
 # ---------------------------------------------------------------
 CAMERA_INDEX = 0
 FRAME_W, FRAME_H = 1280, 720
-DISPLAY_W = 800                       # 左側影像顯示寬度（高度依比例）
-DISPLAY_H = int(DISPLAY_W * FRAME_H / FRAME_W)
-PLANE_W, PLANE_H = 480, 270           # 右側座標平面大小（與畫面同為 16:9）
+MIN_W, MIN_H = 960, 600               # 視窗最小尺寸
 MAX_HANDS = 2
 TRAIL_LEN = 90                        # 軌跡保留點數
 STILL_SPEED = 40                      # 低於此速度 (px/s) 視為「靜止」
@@ -160,7 +163,7 @@ class HandDetector:
             self.mode = "solutions"
             return
         if not os.path.exists(TASK_MODEL_PATH):
-            print("[資訊] 下載 hand_landmarker.task 模型中 ...")
+            print("下載 hand_landmarker.task 模型中 ...")
             urllib.request.urlretrieve(TASK_MODEL_URL, TASK_MODEL_PATH)
         from mediapipe.tasks import python as mp_python
         from mediapipe.tasks.python import vision
@@ -229,7 +232,7 @@ class CaptureWorker(threading.Thread):
             self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_W)
             self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
             if not (self.cap.isOpened() and self.cap.read()[0]):
-                raise RuntimeError("無法開啟攝影機（請檢查是否被其他程式占用或權限未開）")
+                raise RuntimeError("無法開啟攝影機")
             self.detector = HandDetector()
             self.mode = self.detector.mode
             self.status = "ok"
@@ -254,8 +257,8 @@ class CaptureWorker(threading.Thread):
             if self.mirror:
                 frame = cv2.flip(frame, 1)
             hands = self.detector.detect(frame)
-            if not self.mirror:
-                # MediaPipe 假設輸入為鏡像影像；不鏡像時左右手標籤要對調
+            if self.mirror:
+                # 實測：影像鏡像後 MediaPipe 判斷的左右手會相反，因此鏡像時對調標籤
                 swap = {"Left": "Right", "Right": "Left"}
                 hands = [(swap.get(l, l), pts) for l, pts in hands]
             with self.lock:
@@ -330,21 +333,51 @@ class App(tk.Tk):
         self.fps, self.t_last = 0.0, time.time()
         self.photo = None
 
+        # ---- 依螢幕大小設定視窗與字體縮放 ----
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.ui_scale = max(0.8, min(1.6, sh / 1080))      # 以 1080p 為基準
+        self.video_area = (800, 450)      # 左側影像可用區域（隨視窗更新）
+        self.disp_scale = 1.0             # 顯示影像 / 原始影像 的縮放比
+        self.plane_rect = (0, 0, 480, 270)  # 座標平面繪圖區 (x0, y0, w, h)
+        self.frame_aspect = FRAME_W / FRAME_H
+        self.fullscreen = False
+
+        self.minsize(MIN_W, MIN_H)
+        self.geometry(f"{int(sw * 0.85)}x{int(sh * 0.85)}+{int(sw * 0.075)}+{int(sh * 0.05)}")
+        if sys.platform == "win32":
+            try:
+                self.state("zoomed")      # Windows：啟動即最大化
+            except tk.TclError:
+                pass
+        self.bind("<F11>", lambda e: self.toggle_fullscreen())
+        self.bind("<Escape>", lambda e: self.set_fullscreen(False))
+
         self._build_style()
         self._build_ui()
         self.after(15, self.loop)
+
+    def fs(self, size):
+        """依螢幕縮放字體大小"""
+        return max(8, int(round(size * self.ui_scale)))
+
+    def set_fullscreen(self, on):
+        self.fullscreen = on
+        self.attributes("-fullscreen", on)
+
+    def toggle_fullscreen(self):
+        self.set_fullscreen(not self.fullscreen)
 
     # ---------------- 介面建立 ----------------
     def _build_style(self):
         s = ttk.Style(self)
         s.theme_use("clam")
-        s.configure(".", background=BG, foreground=FG, font=(FONT_FAMILY, 10))
+        s.configure(".", background=BG, foreground=FG, font=(FONT_FAMILY, self.fs(10)))
         s.configure("TFrame", background=BG)
         s.configure("Panel.TFrame", background=PANEL)
         s.configure("TLabel", background=BG, foreground=FG)
         s.configure("Panel.TLabel", background=PANEL, foreground=FG)
         s.configure("Title.TLabel", background=PANEL, foreground=ACCENT,
-                    font=(FONT_FAMILY, 12, "bold"))
+                    font=(FONT_FAMILY, self.fs(12), "bold"))
         s.configure("TCheckbutton", background=BG, foreground=FG)
         s.map("TCheckbutton", background=[("active", BG)])
         s.configure("TButton", background="#3c3c3c", foreground=FG, borderwidth=0)
@@ -356,21 +389,33 @@ class App(tk.Tk):
         self.option_add("*TCombobox*Listbox.foreground", FG)
 
     def _build_ui(self):
+        # 狀態列（先 pack 在最底，避免被主區塊擠掉）
+        self.status = tk.StringVar(value="啟動攝影機中 ...")
+        tk.Label(self, textvariable=self.status, bg="#007acc", fg="white", anchor="w",
+                 font=(FONT_FAMILY, self.fs(9)), padx=8).pack(fill="x", side="bottom")
+
         root = ttk.Frame(self, padding=10)
         root.pack(fill="both", expand=True)
+        root.columnconfigure(0, weight=3)     # 影像區占較大比例
+        root.columnconfigure(1, weight=2)     # 右側面板
+        root.rowconfigure(0, weight=1)
 
-        # 左：影像
+        # 左：影像（影像框可伸縮，影像本身置中、維持長寬比）
         left = ttk.Frame(root)
-        left.grid(row=0, column=0, rowspan=2, sticky="n")
-        self.video = tk.Label(left, bg="black", bd=0)
-        self.video.pack()
-        self.show_frame(np.zeros((FRAME_H, FRAME_W, 3), dtype=np.uint8))  # 先放黑畫面固定大小
+        left.grid(row=0, column=0, rowspan=2, sticky="nsew")
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(0, weight=1)
+        self.video_box = tk.Frame(left, bg="black")
+        self.video_box.grid(row=0, column=0, sticky="nsew")
+        self.video_box.bind("<Configure>", self.on_video_resize)
+        self.video = tk.Label(self.video_box, bg="black", bd=0)
+        self.video.place(relx=0.5, rely=0.5, anchor="center")   # place 不會反過來撐大框
         self.video.bind("<Motion>", lambda e: setattr(self, "mouse", (e.x, e.y)))
         self.video.bind("<Leave>", lambda e: setattr(self, "mouse", None))
 
         # 控制列
         ctrl = ttk.Frame(left, padding=(0, 8))
-        ctrl.pack(fill="x")
+        ctrl.grid(row=1, column=0, sticky="ew")
         ttk.Label(ctrl, text="掌心算法").pack(side="left")
         self.method = tk.StringVar(value=list(METHODS)[0])
         ttk.Combobox(ctrl, textvariable=self.method, values=list(METHODS),
@@ -384,14 +429,15 @@ class App(tk.Tk):
         self.show_trail = tk.BooleanVar(value=True)
         ttk.Checkbutton(ctrl, text="軌跡", variable=self.show_trail).pack(side="left", padx=6)
         ttk.Button(ctrl, text="清除軌跡", command=self.clear_trails).pack(side="left", padx=6)
+        ttk.Button(ctrl, text="全螢幕 (F11)", command=self.toggle_fullscreen).pack(side="left", padx=6)
 
         # 右上：座標平面
         right = ttk.Frame(root, style="Panel.TFrame", padding=10)
         right.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
         ttk.Label(right, text="座標平面（正規化 -1 ~ 1）", style="Title.TLabel").pack(anchor="w")
-        self.plane = tk.Canvas(right, width=PLANE_W, height=PLANE_H, bg="#111111",
-                               highlightthickness=0)
-        self.plane.pack(pady=(6, 0))
+        self.plane = tk.Canvas(right, width=480, height=270, bg=PANEL, highlightthickness=0)
+        self.plane.pack(fill="both", expand=True, pady=(6, 0))
+        self.plane.bind("<Configure>", self.on_plane_resize)
 
         # 右下：數值面板
         info = ttk.Frame(root, style="Panel.TFrame", padding=10)
@@ -402,45 +448,58 @@ class App(tk.Tk):
             box = ttk.Frame(info, style="Panel.TFrame")
             box.grid(row=0, column=col, sticky="n", padx=(0, 20))
             tk.Label(box, text=HAND_NAMES[hand], bg=PANEL, fg=HAND_COLORS[hand],
-                     font=(FONT_FAMILY, 12, "bold")).grid(row=0, column=0, sticky="w")
+                     font=(FONT_FAMILY, self.fs(12), "bold")).grid(row=0, column=0, sticky="w")
             vs = {}
             for r, f in enumerate(fields, start=1):
                 ttk.Label(box, text=f + "：", style="Panel.TLabel",
                           foreground=DIM).grid(row=r, column=0, sticky="w")
                 v = tk.StringVar(value="—")
                 tk.Label(box, textvariable=v, bg=PANEL, fg=FG, width=18, anchor="w",
-                         font=("Consolas", 11)).grid(row=r, column=1, sticky="w")
+                         font=("Consolas", self.fs(11))).grid(row=r, column=1, sticky="w")
                 vs[f] = v
             self.info_vars[hand] = vs
 
-        # 狀態列
-        self.status = tk.StringVar(value="啟動攝影機中 ...")
-        tk.Label(self, textvariable=self.status, bg="#007acc", fg="white", anchor="w",
-                 font=(FONT_FAMILY, 9), padx=8).pack(fill="x", side="bottom")
+        self.show_frame(np.zeros((FRAME_H, FRAME_W, 3), dtype=np.uint8))  # 先放黑畫面
 
+    # ---------------- 視窗縮放 ----------------
+    def on_video_resize(self, e):
+        """影像框大小改變時記錄可用區域，下一幀依此縮放"""
+        self.video_area = (max(e.width, 1), max(e.height, 1))
+
+    def on_plane_resize(self, e=None):
+        """座標平面依畫布大小重新計算繪圖區（維持攝影機長寬比、置中）"""
+        cw, ch = max(self.plane.winfo_width(), 1), max(self.plane.winfo_height(), 1)
+        w = min(cw, ch * self.frame_aspect)
+        h = w / self.frame_aspect
+        self.plane_rect = ((cw - w) / 2, (ch - h) / 2, w, h)
         self.draw_plane_grid()
 
     # ---------------- 座標平面 ----------------
     def n2plane(self, nx, ny):
-        return (nx + 1) / 2 * PLANE_W, (1 - ny) / 2 * PLANE_H
+        x0, y0, w, h = self.plane_rect
+        return x0 + (nx + 1) / 2 * w, y0 + (1 - ny) / 2 * h
 
     def draw_plane_grid(self):
         c = self.plane
         c.delete("grid")
-        for v in np.arange(-1, 1.01, 0.25):
+        x0, y0, w, h = self.plane_rect
+        c.create_rectangle(x0, y0, x0 + w, y0 + h, fill="#111111", outline="", tags="grid")
+        for v in np.arange(-1, 1.01, 0.05):
             x, _ = self.n2plane(v, 0)
             _, y = self.n2plane(0, v)
             col = "#555555" if abs(v) < 1e-6 else "#262626"
-            c.create_line(x, 0, x, PLANE_H, fill=col, tags="grid")
-            c.create_line(0, y, PLANE_W, y, fill=col, tags="grid")
+            c.create_line(x, y0, x, y0 + h, fill=col, tags="grid")
+            c.create_line(x0, y, x0 + w, y, fill=col, tags="grid")
         for txt, (nx, ny) in {"I": (0.9, 0.85), "II": (-0.9, 0.85),
                               "III": (-0.9, -0.85), "IV": (0.9, -0.85)}.items():
             c.create_text(*self.n2plane(nx, ny), text=txt, fill="#444444",
-                          font=("Consolas", 12, "bold"), tags="grid")
-        c.create_text(PLANE_W - 14, PLANE_H / 2 - 10, text="+X", fill=DIM, tags="grid")
-        c.create_text(PLANE_W / 2 + 14, 10, text="+Y", fill=DIM, tags="grid")
-        c.create_text(PLANE_W / 2 + 18, PLANE_H / 2 + 10, text="(0,0)", fill=DIM,
-                      font=("Consolas", 8), tags="grid")
+                          font=("Consolas", self.fs(12), "bold"), tags="grid")
+        cx, cy = self.n2plane(0, 0)
+        c.create_text(x0 + w - 14, cy - 10, text="+X", fill=DIM, tags="grid")
+        c.create_text(cx + 14, y0 + 10, text="+Y", fill=DIM, tags="grid")
+        c.create_text(cx + 18, cy + 10, text="(0,0)", fill=DIM,
+                      font=("Consolas", self.fs(8)), tags="grid")
+        c.tag_lower("grid")
 
     def clear_trails(self):
         for t in self.trails.values():
@@ -457,7 +516,7 @@ class App(tk.Tk):
         for hand, r in results.items():
             x, y = self.n2plane(r["nx"], r["ny"])
             color = HAND_COLORS[hand]
-            c.create_line(PLANE_W / 2, PLANE_H / 2, x, y, fill=color, dash=(3, 3), tags="dyn")
+            c.create_line(*self.n2plane(0, 0), x, y, fill=color, dash=(3, 3), tags="dyn")
             c.create_oval(x - 7, y - 7, x + 7, y + 7, outline=color, width=2, tags="dyn")
             c.create_oval(x - 2, y - 2, x + 2, y + 2, fill=color, outline="", tags="dyn")
 
@@ -473,8 +532,8 @@ class App(tk.Tk):
                         cv2.FONT_HERSHEY_SIMPLEX, 1.0, (80, 80, 239), 2)
             hands_px = {}
             if self.mouse is not None:
-                sx, sy = FRAME_W / DISPLAY_W, FRAME_H / DISPLAY_H
-                hands_px["Mock"] = (np.array([self.mouse[0] * sx, self.mouse[1] * sy]), None)
+                k = 1.0 / self.disp_scale    # 顯示座標 → 原始影像座標
+                hands_px["Mock"] = (np.array([self.mouse[0] * k, self.mouse[1] * k]), None)
             self.process(frame, hands_px, time.time())
         else:
             data = self.worker.get()
@@ -580,7 +639,15 @@ class App(tk.Tk):
                     cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2)
 
     def show_frame(self, frame):
-        disp = cv2.resize(frame, (DISPLAY_W, DISPLAY_H))
+        fh, fw = frame.shape[:2]
+        if abs(fw / fh - self.frame_aspect) > 1e-3:   # 攝影機實際比例與預設不同時同步更新
+            self.frame_aspect = fw / fh
+            self.on_plane_resize()
+        aw, ah = self.video_area
+        self.disp_scale = max(min(aw / fw, ah / fh), 0.05)
+        dw, dh = max(int(fw * self.disp_scale), 1), max(int(fh * self.disp_scale), 1)
+        interp = cv2.INTER_AREA if self.disp_scale < 1 else cv2.INTER_LINEAR
+        disp = cv2.resize(frame, (dw, dh), interpolation=interp)
         img = Image.fromarray(cv2.cvtColor(disp, cv2.COLOR_BGR2RGB))
         self.photo = ImageTk.PhotoImage(img)   # 需保留參照，否則會被回收
         self.video.configure(image=self.photo)
@@ -606,7 +673,7 @@ class App(tk.Tk):
         self.worker.stop()
         self.worker.join(timeout=2.0)   # 等背景執行緒結束並釋放攝影機
         self.destroy()
-        print("[資訊] 已停止執行緒、釋放攝影機並關閉視窗")
+        print("已停止執行緒、釋放攝影機並關閉視窗")
 
 
 if __name__ == "__main__":
