@@ -360,7 +360,7 @@ def state_text(t):
         return f"穩定中 {int(t.progress * 100)}%"
     if not t.reachable:
         return "超出範圍,請轉手掌"
-    return "可放置 ✔"
+    return "可放置 "
 
 
 def state_code(t):
@@ -430,7 +430,7 @@ class HandDetector:
         if hasattr(mp, "solutions") and hasattr(mp.solutions, "hands"):
             self.hands = mp.solutions.hands.Hands(
                 static_image_mode=False, max_num_hands=MAX_HANDS, model_complexity=1,
-                min_detection_confidence=0.6, min_tracking_confidence=0.5)
+                min_detection_confidence=0.8, min_tracking_confidence=0.7)
             self.mode = "solutions"
             return
         if not os.path.exists(TASK_MODEL_PATH):
