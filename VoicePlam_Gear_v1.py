@@ -2080,7 +2080,7 @@ class FlowController:
         self.pending_spec = None
         self._set_state(S.ESTOP, "按「解除急停」恢復")
         self.sound.error()
-        self.log("⛔ 軟體急停：手臂已停止", "err")
+        self.log(" 軟體急停：手臂已停止", "err")
 
     def reset_estop(self):
         if self.state != S.ESTOP:
