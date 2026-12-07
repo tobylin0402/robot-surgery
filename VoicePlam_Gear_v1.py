@@ -25,10 +25,11 @@
   Ubuntu 桌機（NVIDIA GPU）：
     pip install torch torchvision                    # 預設就是 CUDA 版
     pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"   # faster-whisper 用 GPU 需要
-    sudo apt install python3-tk portaudio19-dev espeak-ng alsa-utils fonts-noto-cjk
+    sudo apt install python3-tk portaudio19-dev espeak-ng speech-dispatcher alsa-utils fonts-noto-cjk
   共同：
     pip install "ultralytics>=8.4" opencv-python "mediapipe==0.10.21" numpy pillow
-    pip install faster-whisper SpeechRecognition pyaudio pyttsx3
+    pip install faster-whisper SpeechRecognition pyaudio pyttsx3 edge-tts
+  機器人語音（Ubuntu）：sudo apt install mpg123 espeak-ng speech-dispatcher
 
 GPU / CPU：COMPUTE_DEVICE = "auto" 時自動偵測；YOLO 看 PyTorch、Whisper 看 CTranslate2，
            有 GPU 先用 GPU（半精度），載入或推論失敗會自動改回 CPU，狀態列會顯示目前用哪一個。
@@ -344,6 +345,20 @@ SAY = {
     "estop_holding": "手上仍有器械，將放到中立區",
 }
 
+# ---- 1-10b 機器人講話方式（語音播報）----
+TTS_ENGINE = "auto"          # auto：edge → espeak-ng → spd-say → pyttsx3；也可固定 "edge" / "espeak" / "pyttsx3"
+# edge：微軟神經網路語音，台灣國語、自然。每句話第一次需要網路產生，之後存在 tts_cache/ 離線播放
+EDGE_VOICE = "zh-TW-HsiaoChenNeural"   # 女聲：zh-TW-HsiaoChenNeural / zh-TW-HsiaoYuNeural；男聲：zh-TW-YunJheNeural
+EDGE_RATE = "+10%"           # 語速：-50% ~ +50%（手術室建議稍快）
+EDGE_PITCH = "+0Hz"          # 音高：-20Hz 較低沉 ~ +20Hz 較明亮
+EDGE_VOLUME = "+0%"          # 音量：-50% ~ +50%
+TTS_CACHE_DIR = os.path.join(HERE, "tts_cache")
+EDGE_PREWARM_GAP_SEC = 1.5   # 背景預先產生台詞時，每句間隔（太密集容易被限流）
+# espeak-ng（離線備援，聲音較機械）
+ESPEAK_VOICE = "cmn+f3"      # cmn 普通話；+f1~f5 女聲、+m1~m7 男聲
+ESPEAK_SPEED = 165           # 每分鐘字數（預設 175）
+ESPEAK_PITCH = 50            # 0~99
+
 # ---- 1-11 介面配色 ----
 BG, PANEL, FG, DIM, ACCENT = "#1e1e1e", "#252526", "#d4d4d4", "#808080", "#4fc3f7"
 HAND_COLORS = {"Left": "#66bb6a", "Right": "#ffa726", "Mock": "#ef5350"}
@@ -657,16 +672,46 @@ class SoundFX:
         return path
 
 
+def _mp3_player():
+    """找可以播 mp3 的程式（edge-tts 輸出 mp3）"""
+    for cmd in (["mpg123", "-q"], ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"],
+                ["mpv", "--no-video", "--really-quiet"], ["cvlc", "--play-and-exit", "--quiet"]):
+        if shutil.which(cmd[0]):
+            return cmd
+    return None
+
+
 class Speaker:
-    """背景執行緒依序播報（沿用程式 A）：pyttsx3 → PowerShell(System.Speech) → espeak-ng → 只印出文字"""
+    """
+    背景執行緒依序播報。引擎順序（TTS_ENGINE = "auto"）：
+      edge-tts（台灣國語神經網路語音，有快取）→ espeak-ng → spd-say → pyttsx3 / PowerShell
+    edge-tts 的每一句都存成 tts_cache/<雜湊>.mp3：同一句話只要產生一次，之後不連網也能播。
+    程式啟動時會在背景先把固定台詞全部產生好，第一次講話就不會延遲。
+    """
     VOICE_KEYS_ZH = ("zh-tw", "zh_tw", "zh-cn", "chinese", "hanhan", "yating", "zhiwei", "huihui", "cmn", "mandarin")
 
     def __init__(self, log=print, rate=170):
         self.log = log
         self.rate = rate
         self.busy = False
+        self.engine = "未播報過"
+        self._warned = False
+        self._edge_down_until = 0.0
+        self._lock = threading.Lock()
+        self.player = _mp3_player()
+        try:
+            import edge_tts  # noqa: F401
+            self.edge_ok = True
+        except ImportError:
+            self.edge_ok = False
+        if TTS_ENGINE in ("auto", "edge") and not (self.edge_ok and self.player):
+            miss = [x for x, ok in (("pip install edge-tts", self.edge_ok),
+                                    ("sudo apt install mpg123", self.player)) if not ok]
+            self.log("想要更自然的台灣國語播報：" + "、".join(miss) + "（目前先用 espeak-ng）", "info")
         self._q = queue.Queue()
         threading.Thread(target=self._worker, daemon=True).start()
+        if self.edge_ok and self.player and TTS_ENGINE in ("auto", "edge"):
+            threading.Thread(target=self._prewarm, daemon=True).start()
 
     def say(self, text):
         self._q.put(text)
@@ -674,26 +719,130 @@ class Speaker:
     def stop(self):
         self._q.put(None)
 
+    # ---------------- 引擎順序 ----------------
+    def _engines(self):
+        edge = [("edge-tts", self._edge)]
+        if sys.platform.startswith("win"):
+            rest = [("pyttsx3", self._pyttsx3), ("PowerShell", self._powershell)]
+        elif sys.platform.startswith("linux"):
+            rest = [("espeak-ng", self._espeak), ("spd-say", self._spd_say), ("pyttsx3", self._pyttsx3)]
+        else:
+            rest = [("pyttsx3", self._pyttsx3)]
+        if TTS_ENGINE == "edge" or TTS_ENGINE == "auto":
+            return edge + rest
+        if TTS_ENGINE == "espeak":
+            return [("espeak-ng", self._espeak), ("spd-say", self._spd_say), ("pyttsx3", self._pyttsx3)]
+        if TTS_ENGINE == "pyttsx3":
+            return [("pyttsx3", self._pyttsx3)] + [e for e in rest if e[0] != "pyttsx3"]
+        return rest
+
     def _worker(self):
-        try:                                  # pyttsx3 (SAPI5) 在子執行緒中需先初始化 COM
-            import pythoncom
-            pythoncom.CoInitialize()
-        except Exception:  # noqa: BLE001
-            try:
-                import comtypes
-                comtypes.CoInitialize()
+        if sys.platform.startswith("win"):
+            try:                              # pyttsx3 (SAPI5) 在子執行緒中需先初始化 COM
+                import pythoncom
+                pythoncom.CoInitialize()
             except Exception:  # noqa: BLE001
-                pass
+                try:
+                    import comtypes
+                    comtypes.CoInitialize()
+                except Exception:  # noqa: BLE001
+                    pass
         while True:
             text = self._q.get()
             if text is None:
                 break
             self.busy = True
-            ok = self._pyttsx3(text) or self._powershell(text) or self._espeak(text)
-            if not ok:
+            used = None
+            for name, fn in self._engines():
+                if fn(text):
+                    used = name
+                    break
+            if used is None:
+                self.engine = "無（沒有聲音）"
                 print(f"[語音播報（無 TTS 引擎）] {text}")
+                if not self._warned:
+                    self._warned = True
+                    hint = ("sudo apt install espeak-ng speech-dispatcher" if sys.platform.startswith("linux")
+                            else "pip install pyttsx3")
+                    self.log(f"機器人沒有語音：找不到可用的語音引擎 → 請執行 {hint}", "err")
+            elif used != self.engine:
+                self.engine = used
+                self.log(f"語音播報引擎：{used}", "ok")
             self.busy = False
 
+    # ---------------- edge-tts（快取 + 背景預先產生）----------------
+    @staticmethod
+    def _cache_path(text):
+        import hashlib
+        key = f"{EDGE_VOICE}|{EDGE_RATE}|{EDGE_PITCH}|{EDGE_VOLUME}|{text}"
+        return os.path.join(TTS_CACHE_DIR, hashlib.md5(key.encode("utf-8")).hexdigest() + ".mp3")
+
+    def _edge_make(self, text, path):
+        """產生 mp3（需要網路）；先寫暫存檔再改名，避免播到寫一半的檔案"""
+        if time.time() < self._edge_down_until:
+            return False
+        import asyncio
+        import edge_tts
+        os.makedirs(TTS_CACHE_DIR, exist_ok=True)
+        tmp = path + f".{threading.get_ident()}.tmp"
+        try:
+            kw = dict(rate=EDGE_RATE, pitch=EDGE_PITCH, volume=EDGE_VOLUME)
+            try:                                  # 新版 edge-tts 有內建重試參數；舊版沒有就用預設
+                comm = edge_tts.Communicate(text, EDGE_VOICE, max_retries=4, retry_delay=2.0, **kw)
+            except TypeError:
+                comm = edge_tts.Communicate(text, EDGE_VOICE, **kw)
+            asyncio.run(asyncio.wait_for(comm.save(tmp), timeout=20))
+            if os.path.getsize(tmp) < 500:
+                raise RuntimeError("產生的音檔是空的")
+            os.replace(tmp, path)
+            return True
+        except Exception as e:  # noqa: BLE001
+            self._edge_down_until = time.time() + 60          # 連不上就 60 秒內不再嘗試，直接用備援
+            self.log(f"edge-tts 產生語音失敗（可能沒網路），暫時改用備援引擎：{e}", "warn")
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return False
+
+    def _edge(self, text):
+        if not (self.edge_ok and self.player):
+            return False
+        path = self._cache_path(text)
+        if not os.path.exists(path):
+            with self._lock:
+                if not os.path.exists(path) and not self._edge_make(text, path):
+                    return False
+        try:
+            r = subprocess.run(self.player + [path], timeout=20,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return r.returncode == 0
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _prewarm(self):
+        """把所有固定台詞先產生好（含每個器械名稱），之後播放不用等網路"""
+        texts = set()
+        for tpl in SAY.values():
+            if "{name}" in tpl:
+                texts.update(tpl.format(name=sp.zh) for sp in INSTRUMENTS)
+            else:
+                texts.add(tpl)
+        made = 0
+        for t in sorted(texts):
+            path = self._cache_path(t)
+            if os.path.exists(path):
+                continue
+            with self._lock:
+                if not os.path.exists(path):
+                    if not self._edge_make(t, path):
+                        return
+                    made += 1
+            time.sleep(EDGE_PREWARM_GAP_SEC)      # 放慢預先產生的速度，避免被服務端當成大量請求而擋掉
+        if made:
+            self.log(f"edge-tts 已預先產生 {made} 句台詞（{EDGE_VOICE}，語速 {EDGE_RATE}）", "ok")
+
+    # ---------------- 其他引擎 ----------------
     def _pyttsx3(self, text):
         try:
             import pyttsx3
@@ -738,16 +887,29 @@ class Speaker:
         exe = shutil.which("espeak-ng") or shutil.which("espeak")
         if not exe:
             return False
+        for voice in (ESPEAK_VOICE, "cmn", "zh"):          # 新版叫 cmn（普通話），舊版叫 zh
+            try:
+                r = subprocess.run([exe, "-v", voice, "-s", str(ESPEAK_SPEED), "-p", str(ESPEAK_PITCH), text],
+                                   timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                if r.returncode == 0 and b"not found" not in (r.stderr or b"").lower():
+                    return True
+            except Exception:  # noqa: BLE001
+                return False
+        return False
+
+    @staticmethod
+    def _spd_say(text):
+        exe = shutil.which("spd-say")
+        if not exe:
+            return False
         try:
-            subprocess.run([exe, "-v", "cmn", text], timeout=20,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return True
+            r = subprocess.run([exe, "-w", "-l", "zh", text], timeout=20,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return r.returncode == 0
         except Exception:  # noqa: BLE001
             return False
 
 
-# =============================================================================
-# 7. 收音 + Whisper（腳踏控制的「按住說話」）
 # =============================================================================
 def pip_hint(pkgs):
     """給出「用目前這個 Python」安裝的指令，避免裝到別的環境"""
@@ -2874,6 +3036,8 @@ class App(_TkBase):
         self.log("程式啟動：按住空白鍵 0.6 秒說話、快速按兩下強制鬆手，ESC = 軟體急停", "step")
         self.log("手臂目前為模擬手臂（SimArm）；實體急停按鈕請另外保留", "warn")
         self.t_prev = time.time()
+        self.t_panel = 0.0
+        self._last_cfg = {}
         self.after(300, self._auto_load_weight)
         self.after(15, self.loop)
 
@@ -2930,9 +3094,12 @@ class App(_TkBase):
         f.pack(fill="x", pady=(0, 8))
         return f
 
-    def _label(self, parent, var, size=10, color=FG, bold=False, wrap=420, bg=PANEL):
-        lb = tk.Label(parent, textvariable=var, bg=bg, fg=color, anchor="w", justify="left", wraplength=wrap,
+    def _label(self, parent, var, size=10, color=FG, bold=False, wrap=420, bg=PANEL, lines=None):
+        """lines：固定行數。文字長短改變時標籤高度不變，整個面板才不會一直重新排版（避免閃爍、跳動）"""
+        lb = tk.Label(parent, textvariable=var, bg=bg, fg=color, anchor="nw", justify="left", wraplength=wrap,
                       font=(FONT_FAMILY, self.fs(size), "bold" if bold else "normal"))
+        if lines:
+            lb.config(height=lines)
         lb.pack(fill="x")
         return lb
 
@@ -2991,11 +3158,11 @@ class App(_TkBase):
         f = self._card(right, "流程狀態", "#ffd54f")
         self.state_var, self.detail_var, self.info_var = tk.StringVar(), tk.StringVar(), tk.StringVar()
         self.state_lbl = self._label(f, self.state_var, 15, "#ffd54f", True)
-        self._label(f, self.detail_var, 10)
+        self._label(f, self.detail_var, 10, lines=2)
         self.progress_var = tk.DoubleVar(value=0.0)
         ttk.Progressbar(f, style="Flow.Horizontal.TProgressbar", maximum=1.0,
                         variable=self.progress_var).pack(fill="x", pady=4)
-        self._label(f, self.info_var, 9, DIM)
+        self._label(f, self.info_var, 9, DIM, lines=3)
 
         f = self._card(right, "⌨ 空白鍵 / 🎤 語音", "#29b6f6")
         row = tk.Frame(f, bg=PANEL)
@@ -3005,18 +3172,18 @@ class App(_TkBase):
                                   font=(FONT_FAMILY, self.fs(12), "bold"), pady=4)
         self.pedal_lbl.pack(side="left")
         self.voice_status_var, self.voice_text_var, self.cmd_var = tk.StringVar(), tk.StringVar(value="尚無語音"), tk.StringVar()
-        self.voice_status_lbl = self._label(f, self.voice_status_var, 9, DIM)
+        self.voice_status_lbl = self._label(f, self.voice_status_var, 9, DIM, lines=2)
         self.mic_level_var = tk.DoubleVar(value=0.0)
         self.mic_level_txt = tk.StringVar(value="麥克風音量：—")
-        self._label(f, self.mic_level_txt, 9, DIM)
+        self._label(f, self.mic_level_txt, 9, DIM, lines=1)
         ttk.Progressbar(f, style="Flow.Horizontal.TProgressbar", maximum=1.0,
                         variable=self.mic_level_var).pack(fill="x", pady=(0, 4))
-        self._label(f, self.voice_text_var, 11, "#e0e0e0", True)
-        self.cmd_lbl = self._label(f, self.cmd_var, 13, "#a5d6a7", True)
+        self._label(f, self.voice_text_var, 11, "#e0e0e0", True, lines=1)
+        self.cmd_lbl = self._label(f, self.cmd_var, 13, "#a5d6a7", True, lines=1)
 
         f = self._card(right, "手臂（模擬）", "#ef9a9a")
         self.arm_var = tk.StringVar()
-        self._label(f, self.arm_var, 9, FG)
+        self._label(f, self.arm_var, 9, FG, lines=2)
         row = tk.Frame(f, bg=PANEL)
         row.pack(fill="x", pady=(4, 0))
         tk.Button(row, text="軟體急停 (ESC)", bg="#b71c1c", fg="white", activebackground="#d32f2f", relief="flat",
@@ -3265,7 +3432,9 @@ class App(_TkBase):
         self.flow.tick(now, perc)
         if new:
             self._render(perc)
-        self._update_panel()
+        if now - self.t_panel >= 0.1:            # 面板 10 Hz 更新就夠，不必跟著主迴圈 60 Hz 一直重畫
+            self.t_panel = now
+            self._update_panel()
 
     # ---------------------------------------------------------------- 畫面
     def _render(self, perc):
@@ -3372,40 +3541,53 @@ class App(_TkBase):
         aw, ah = self.video_area
         self.disp_scale = max(min(aw / fw, ah / fh), 0.05)
         disp = img.resize((max(int(fw * self.disp_scale), 1), max(int(fh * self.disp_scale), 1)), Image.BILINEAR)
-        self.photo = ImageTk.PhotoImage(disp)
-        self.video.configure(image=self.photo)
+        if self.photo is not None and (self.photo.width(), self.photo.height()) == disp.size:
+            self.photo.paste(disp)               # 同尺寸直接覆寫像素，不換圖片物件
+        else:
+            self.photo = ImageTk.PhotoImage(disp)
+            self.video.configure(image=self.photo)
+
+    def _setv(self, var, value):
+        """內容沒變就不更新：Tk 每次 set 都會重新排版，頻繁更新是畫面閃爍的主因之一"""
+        if var.get() != value:
+            var.set(value)
+
+    def _cfg(self, widget, key, **kw):
+        if self._last_cfg.get(key) != kw:
+            self._last_cfg[key] = kw
+            widget.config(**kw)
 
     def _update_panel(self):
         st = self.flow.status()
-        self.state_var.set(st["zh"])
-        self.detail_var.set(st["detail"])
-        self.progress_var.set(st["progress"])
+        self._setv(self.state_var, st["zh"])
+        self._setv(self.detail_var, st["detail"])
+        self._setv(self.progress_var, round(float(st["progress"]), 2))
         cur = self.flow.cur_spec.zh if self.flow.cur_spec else "—"
         pend = self.flow.pending_spec.zh if self.flow.pending_spec else "—"
         s = self.flow.stats
-        self.info_var.set(f"目前器械：{cur}｜排隊：{pend}｜最後播報：{self.flow.last_say}\n"
+        self._setv(self.info_var, f"目前器械：{cur}｜排隊：{pend}｜最後播報：{self.flow.last_say}\n"
                           f"交付 {s['handed']}、取消 {s['canceled']}、放中立區 {s['neutral']}、強制鬆手 {s['forced']}、"
                           f"收回 {s['returned']}、自動收 {s['collected']}")
         pedal = self.rec_phase if self.rec_phase != "待命" else ("按下" if self.pedal.down else "待命")
-        self.pedal_var.set(f"空白鍵：{pedal}")
-        self.pedal_lbl.config(bg={"收音中": "#2e7d32", "尾音": "#1565c0", "辨識中": "#6a1b9a", "語音未就緒": "#c62828",
+        self._setv(self.pedal_var, f"空白鍵：{pedal}")
+        self._cfg(self.pedal_lbl, "pedal", bg={"收音中": "#2e7d32", "尾音": "#1565c0", "辨識中": "#6a1b9a", "語音未就緒": "#c62828",
                                   "按下": "#f9a825"}.get(pedal, "#333333"))
-        self.voice_status_var.set(self.voice.status_msg)
-        self.voice_status_lbl.config(fg="#ef5350" if self.voice.status == "fail" else ("#66bb6a" if self.voice.ready() else "#ffb74d"))
+        self._setv(self.voice_status_var, self.voice.status_msg)
+        self._cfg(self.voice_status_lbl, "vstat", fg="#ef5350" if self.voice.status == "fail" else ("#66bb6a" if self.voice.ready() else "#ffb74d"))
         if self.voice.mic_ok:
             lv = self.voice.level_dbfs
-            self.mic_level_var.set(min(1.0, max(0.0, (lv + 70.0) / 60.0)))     # -70 ~ -10 dBFS 對應 0 ~ 1
-            self.mic_level_txt.set(f"麥克風音量：{lv:5.1f} dBFS（說話時應明顯跳動）")
+            self._setv(self.mic_level_var, round(min(1.0, max(0.0, (lv + 70.0) / 60.0)), 2))     # -70 ~ -10 dBFS 對應 0 ~ 1
+            self._setv(self.mic_level_txt, f"麥克風音量：{lv:5.1f} dBFS（說話時應明顯跳動）")
         else:
-            self.mic_level_var.set(0.0)
-            self.mic_level_txt.set("麥克風音量：未開啟")
+            self._setv(self.mic_level_var, 0.0)
+            self._setv(self.mic_level_txt, "麥克風音量：未開啟")
         x, y, z, yaw = self.arm.pose()
-        self.arm_var.set(f"位置 ({x:.0f}, {y:.0f}, {z:.0f}) mm｜yaw {yaw:+.0f}°｜夾爪 "
+        self._setv(self.arm_var, f"位置 ({x:.0f}, {y:.0f}, {z:.0f}) mm｜yaw {yaw:+.0f}°｜夾爪 "
                          f"{'閉合' if self.arm.gripper_closed else '張開'}｜夾著 {self.arm.holding or '—'}"
                          f"{'｜暫停中' if self.arm.paused else ''}｜佇列 {len(self.arm.queue)}")
         src = "Mock 掌心（滑鼠）" if self.mock_cam else f"攝影機 {CAMERA_INDEX}"
-        self.status_var.set(f"影像：{src}｜手 {len(self.perc.hands)} 隻｜器械 {len(self.perc.insts)} 個｜"
-                            f"{self.weight_status}｜{self._device_text()}")
+        self._setv(self.status_var, f"影像：{src}｜手 {len(self.perc.hands)} 隻｜器械 {len(self.perc.insts)} 個｜"
+                            f"{self.weight_status}｜{self._device_text()}｜語音播報：{self.speaker.engine}")
 
     def _device_text(self):
         m = self.inst_worker.model
