@@ -7,15 +7,15 @@
   (B) 掌心姿態 + 手術器械關鍵點整合測試：MediaPipe 掌心/虎口放置向量、One Euro 平滑、穩定判定、
       best_s.pt（YOLO26-pose）器械 10 關鍵點、PCA 器械方向
 依流程圖實作：
-  ① 叫器械：踩住腳踏 0.6 秒 →「叮↑」收音 → 放開再收 0.3 秒 →「叮↓」→ Whisper + 關鍵字 → 複誦 → 夾取 → 預備點
+  叫器械：踩住腳踏 0.6 秒 →「叮↑」收音 → 放開再收 0.3 秒 →「叮↓」→ Whisper + 關鍵字 → 複誦 → 夾取 → 預備點
               （銳器：直接放中立區）；辨識失敗：「嘟嘟」+「請再說一次」
-  ② 接器械：到預備點提示 → 相機確認手心朝上在遞交區且穩定 → 移到手上方 → 低速送最後 5 cm
+  接器械：到預備點提示 → 相機確認手心朝上在遞交區且穩定 → 移到手上方 → 低速送最後 5 cm
               → 確認握住（手蓋住手把特徵點 + 手與手把重疊 0.5 秒）→「器械交給您」→ 開爪
-  ③ 取消：踩住說「取消」→「已取消」→ 停止、器械放回原位 → 待命；說「不是，要 XX」→ 取消後直接改拿 XX
-  ④ 手離開畫面（送進手過程中）：原地暫停、繼續夾著 → 5 秒內回來繼續；超過 5 秒放到中立區
-  ⑤ 強制鬆手：腳踏踩兩下 →「即將放手」→ 立即鬆開夾爪
-  ⑥ 收器械：A 手握器械說「拿走器械」→ 夾住 →「已握緊，請鬆手」→ 上提 → 醫師鬆手 → 送已使用區
-              （5 秒沒鬆手 → 鬆爪「請再試一次」）；B 醫師放到中立區 → 相機確認放下 → 空檔收到已使用區
+  取消：踩住說「取消」→「已取消」→ 停止、器械放回原位 → 待命；說「不是，要 XX」→ 取消後直接改拿 XX
+  手離開畫面（送進手過程中）：原地暫停、繼續夾著 → 5 秒內回來繼續；超過 5 秒放到中立區
+  強制鬆手：腳踏踩兩下 →「即將放手」→ 立即鬆開夾爪
+  收器械：(1) 手握器械說「拿走器械」→ 夾住 →「已握緊，請鬆手」→ 上提 → 醫師鬆手 → 送已使用區
+              （5 秒沒鬆手 → 鬆爪「請再試一次」）；(2) 醫師放到中立區 → 相機確認放下 → 空檔收到已使用區
   ※ 實體急停按鈕另外保留（硬體直接切斷伺服），本程式的 ESC 只是「軟體急停」
 
 -----------------------------------------------------------------
@@ -170,11 +170,11 @@ MIRROR_DEFAULT = True            # ※ Homography 校正時的鏡像設定必須
 MAX_HANDS = 2
 PERCEPTION_STALE_SEC = 0.6       # 超過這麼久沒有新影像 → 視為看不到手（避免拿舊畫面當真）
 
-# ---- 1-2 腳踏（①③⑤）----
+# ---- 1-2 腳踏（叫器械、取消、強制鬆手）----
 PEDAL_KEYSYM = "space"           # 目前用空白鍵代替踏板；USB 踏板多半模擬鍵盤按鍵，到時改這裡
-PEDAL_LONG_SEC = 0.6             # 踩住超過這個時間 → 開始收音（①③⑥A）
+PEDAL_LONG_SEC = 0.6             # 踩住超過這個時間 → 開始收音（叫器械、取消、拿走器械）
 PEDAL_TAP_MAX_SEC = 0.35         # 一次「點踩」的最長時間
-PEDAL_DOUBLE_GAP_SEC = 0.40      # 兩次點踩的間隔上限 → 踩兩下（⑤）
+PEDAL_DOUBLE_GAP_SEC = 0.40      # 兩次點踩的間隔上限 → 踩兩下（強制鬆手）
 PEDAL_AUTOREPEAT_MS = 40         # 放開後 40 ms 內又按下 → 視為鍵盤自動重複，不算放開
 
 # ---- 1-3 收音與語音辨識 ----
@@ -276,7 +276,7 @@ Z_PREP = Z_HANDOVER + 50.0
 APPROACH_DIR = (0.0, 0.0, -1.0)               # 送進手的方向（預設由上往下）
 APPROACH_STANDOFF_MM = 50.0                   # 「最後約 5 cm」
 RETREAT_MM = 60.0
-TAKEBACK_LIFT_MM = 8.0                        # ⑥A 上提 5–10 mm
+TAKEBACK_LIFT_MM = 8.0                        # 拿走器械時上提 5–10 mm
 V_FAST, V_PICK, V_SLOW, V_RETREAT = 250.0, 80.0, 25.0, 60.0   # mm/s
 A_MAX = 600.0                                 # mm/s²
 YAW_SPEED_DPS = 120.0                         # 腕部旋轉 deg/s
@@ -288,12 +288,12 @@ REPLAN_MIN_SEC = 0.4           # 重新規劃最短間隔（避免一直改目�
 RETARGET_MM = 30.0             # 手移動超過此距離 → 重新規劃
 HAND_LOST_SEC = 0.5            # 連續看不到手多久才算「手離開」
 HAND_BACK_SEC = 0.3            # 手回來要連續看到多久
-HAND_LOST_TIMEOUT = 5.0        # ④ 5 秒
+HAND_LOST_TIMEOUT = 5.0        # 手離開畫面 5 秒
 GRIP_OVERLAP_MIN = 0.35        # 手凸包 ∩ 手把 / 手把面積（手在不在手把上）
 GRIP_FEATURE_MIN = 0.60        # 「蓋住」比例：手把關鍵點被手指遮住，或 5 指尖中至少 3 指收進手把範圍
 GRIP_TIP_IDS = (4, 8, 12, 16, 20)
 GRIP_TIP_MARGIN_MM = 15.0      # 指尖判定用：手把四周外擴的距離
-GRIP_HOLD_SEC = 0.5            # ② 重疊 0.5 秒
+GRIP_HOLD_SEC = 0.5            # 握住需重疊 0.5 秒
 GRIP_DROPOUT_SEC = 0.10        # 短暫失誤容許（偵測閃爍）
 GRIP_REMIND_SEC = 8.0
 GRIP_REQUIRE_FORCE = False     # True：另外要求夾爪負載（醫師拉一下）
@@ -301,12 +301,12 @@ GRIP_FORCE_MIN = 0.5
 HANDLE_LEN_MM, HANDLE_W_MM = 80.0, 24.0       # 虛擬手把（夾在夾爪上的器械）尺寸
 INSTR_LEN_MM = 140.0                          # 畫面上畫器械用
 WAIT_HAND_REMIND_SEC = 10.0
-FORCE_RELEASE_DELAY = 0.5      # ⑤「即將放手」後多久開爪（0 = 立即）
-TAKEBACK_SEARCH_PX = 200       # ⑥A 在手附近找器械的半徑
-RELEASE_OVERLAP_MAX = 0.15     # ⑥A 手與器械重疊低於此值 → 視為鬆手
+FORCE_RELEASE_DELAY = 0.5      # 強制鬆手：「即將放手」後多久開爪（0 = 立即）
+TAKEBACK_SEARCH_PX = 200       # 拿走器械：在手附近找器械的半徑
+RELEASE_OVERLAP_MAX = 0.15     # 拿走器械：手與器械重疊低於此值 → 視為鬆手
 RELEASE_HOLD_SEC = 0.3
 TAKEBACK_RELEASE_TIMEOUT = 5.0
-NEUTRAL_AUTO_COLLECT = True    # ⑥B
+NEUTRAL_AUTO_COLLECT = True    # 空檔自動收中立區
 NEUTRAL_STABLE_SEC = 2.0       # 器械在中立區靜止多久才算「放下」
 NEUTRAL_STILL_PX = 12.0
 NEUTRAL_HAND_CLEAR_PX = 150.0  # 手離器械至少這麼遠
@@ -352,6 +352,8 @@ EDGE_VOICE = "zh-TW-HsiaoChenNeural"   # 女聲：zh-TW-HsiaoChenNeural / zh-TW-
 EDGE_RATE = "+10%"           # 語速：-50% ~ +50%（手術室建議稍快）
 EDGE_PITCH = "+0Hz"          # 音高：-20Hz 較低沉 ~ +20Hz 較明亮
 EDGE_VOLUME = "+0%"          # 音量：-50% ~ +50%
+TTS_KEEP_CACHE = False       # False：每句播完就刪掉，不留任何語音檔（每次播報都要連網，約慢 0.5~1 秒）
+                             # True ：存在 tts_cache/，同一句第二次起離線秒播
 TTS_CACHE_DIR = os.path.join(HERE, "tts_cache")
 EDGE_PREWARM_GAP_SEC = 1.5   # 背景預先產生台詞時，每句間隔（太密集容易被限流）
 # espeak-ng（離線備援，聲音較機械）
@@ -710,7 +712,7 @@ class Speaker:
             self.log("想要更自然的台灣國語播報：" + "、".join(miss) + "（目前先用 espeak-ng）", "info")
         self._q = queue.Queue()
         threading.Thread(target=self._worker, daemon=True).start()
-        if self.edge_ok and self.player and TTS_ENGINE in ("auto", "edge"):
+        if TTS_KEEP_CACHE and self.edge_ok and self.player and TTS_ENGINE in ("auto", "edge"):
             threading.Thread(target=self._prewarm, daemon=True).start()
 
     def say(self, text):
@@ -783,7 +785,7 @@ class Speaker:
             return False
         import asyncio
         import edge_tts
-        os.makedirs(TTS_CACHE_DIR, exist_ok=True)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + f".{threading.get_ident()}.tmp"
         try:
             kw = dict(rate=EDGE_RATE, pitch=EDGE_PITCH, volume=EDGE_VOLUME)
@@ -808,6 +810,23 @@ class Speaker:
     def _edge(self, text):
         if not (self.edge_ok and self.player):
             return False
+        if not TTS_KEEP_CACHE:                    # 不留檔：產生到系統暫存區 → 播放 → 立刻刪除
+            import tempfile
+            fd, path = tempfile.mkstemp(suffix=".mp3", prefix="handover_tts_")
+            os.close(fd)
+            try:
+                if not self._edge_make(text, path):
+                    return False
+                r = subprocess.run(self.player + [path], timeout=20,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return r.returncode == 0
+            except Exception:  # noqa: BLE001
+                return False
+            finally:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
         path = self._cache_path(text)
         if not os.path.exists(path):
             with self._lock:
@@ -959,13 +978,13 @@ def run_mic_test():
         import speech_recognition as sr
         print("  SpeechRecognition OK")
     except Exception as e:  # noqa: BLE001
-        print("  ✗ " + import_error_text("SpeechRecognition", e, "SpeechRecognition"))
+        print("  [失敗] " + import_error_text("SpeechRecognition", e, "SpeechRecognition"))
         return False
     try:
         import pyaudio  # noqa: F401
         print("  PyAudio OK")
     except Exception as e:  # noqa: BLE001
-        print(f"  ✗ PyAudio 匯入失敗（{e}）→ Ubuntu 先 sudo apt install portaudio19-dev，再 {pip_hint('pyaudio')}")
+        print(f"  [失敗] PyAudio 匯入失敗（{e}）→ Ubuntu 先 sudo apt install portaudio19-dev，再 {pip_hint('pyaudio')}")
         return False
     print("== 2. 麥克風清單（填入 MIC_DEVICE_INDEX 可指定）==")
     try:
@@ -976,7 +995,7 @@ def run_mic_test():
     print(f"  目前使用：{describe_mic(sr, MIC_DEVICE_INDEX)}")
     src, mic, err = open_microphone(sr)
     if src is None:
-        print(f"  ✗ 麥克風無法開啟：{err}")
+        print(f"  [失敗] 麥克風無法開啟：{err}")
         return False
     print("== 3. 錄音 3 秒，請說「剪刀」==")
     frames, t0 = [], time.time()
@@ -990,7 +1009,7 @@ def run_mic_test():
     rms_db = 20 * math.log10(float(np.sqrt(np.mean(x * x))) + 1e-12)
     print(f"  整體音量 {rms_db:.1f} dBFS（門檻 {REC_MIN_DBFS}）、峰值 {peak:.3f}")
     if peak < 0.01:
-        print("  ✗ 幾乎沒有聲音：檢查系統設定的輸入裝置／麥克風是否靜音，或改 MIC_DEVICE_INDEX")
+        print("  [失敗] 幾乎沒有聲音：檢查系統設定的輸入裝置／麥克風是否靜音，或改 MIC_DEVICE_INDEX")
     print("== 4. Whisper 辨識 ==")
     logs = []
     vw = VoiceWorker(post=lambda f, *a: f(*a), on_result=lambda r: None, log=lambda m, t=None: logs.append(m))
@@ -998,7 +1017,7 @@ def run_mic_test():
     for m in logs:
         print("  " + m)
     if vw.model is None:
-        print(f"  ✗ {vw.status_msg}")
+        print(f"  [失敗] {vw.status_msg}")
         return False
     vw.rate, vw.width = src.SAMPLE_RATE, src.SAMPLE_WIDTH
     res = vw._recognize(raw, sr)
@@ -1963,7 +1982,7 @@ def point_in_hull(hull, pt):
 
 
 # =============================================================================
-# 13. ⑥B 中立區監看：放下且靜止、手已離開、不是機器人剛放的 → 可以收
+# 13. 中立區監看：放下且靜止、手已離開、不是機器人剛放的 → 可以收
 # =============================================================================
 class NeutralMonitor:
     def __init__(self):
@@ -2051,12 +2070,12 @@ class S:
 
 
 STATE_ZH = {
-    S.IDLE: "待命", S.FETCH: "① 夾取器械", S.SHARP: "① 銳器放中立區", S.WAIT_HAND: "② 等待醫師伸手",
-    S.APPROACH: "② 移到手上方", S.INSERT: "② 低速送入手中", S.CONFIRM: "② 確認握住",
-    S.HANDOFF: "② 交付、放手", S.HAND_LOST: "④ 手離開畫面（暫停）", S.DROP_NEUTRAL: "④ 放到中立區",
-    S.CANCELING: "③ 取消，放回原位", S.FORCE: "⑤ 強制鬆手", S.TB_MOVE: "⑥A 移動夾住器械",
-    S.TB_WAIT: "⑥A 等待醫師鬆手", S.TB_TO_USED: "⑥A 送到已使用區", S.TB_ABORT: "⑥A 放棄、鬆爪",
-    S.COLLECT: "⑥B 收中立區器械", S.HOMING: "回待命位置", S.ESTOP: "⛔ 軟體急停",
+    S.IDLE: "待命", S.FETCH: "夾取器械", S.SHARP: "銳器放中立區", S.WAIT_HAND: "等待醫師伸手",
+    S.APPROACH: "移到手上方", S.INSERT: "低速送入手中", S.CONFIRM: "確認握住",
+    S.HANDOFF: "交付、放手", S.HAND_LOST: "手離開畫面（暫停）", S.DROP_NEUTRAL: "放到中立區",
+    S.CANCELING: "取消，放回原位", S.FORCE: "強制鬆手", S.TB_MOVE: "移動夾住器械",
+    S.TB_WAIT: "等待醫師鬆手", S.TB_TO_USED: "送到已使用區", S.TB_ABORT: "放棄、鬆爪",
+    S.COLLECT: "收中立區器械", S.HOMING: "回待命位置", S.ESTOP: "軟體急停",
 }
 CANCELABLE = {S.FETCH, S.SHARP, S.WAIT_HAND, S.APPROACH, S.INSERT, S.CONFIRM, S.HAND_LOST,
               S.TB_MOVE, S.TB_WAIT, S.COLLECT}
@@ -2106,7 +2125,7 @@ class FlowController:
         text = SAY[key].format(**kw)
         self.last_say = text
         self.speaker.say(text)
-        self.log(f"🔊 機器人：{text}", "say")
+        self.log(f"機器人：{text}", "say")
 
     def _set_state(self, st, detail=""):
         if st != self.state:
@@ -2181,7 +2200,7 @@ class FlowController:
             return
         cmd = parse_command(res.get("text", ""))
         self.last_cmd = cmd
-        self.log(f"🎤「{res.get('text', '')}」→ {cmd.describe()}", "voice")
+        self.log(f"語音「{res.get('text', '')}」→ {cmd.describe()}", "voice")
         k, st = cmd.kind, self.state
         if k == "redirect":
             if st in CANCELABLE:
@@ -2281,20 +2300,20 @@ class FlowController:
         self.arm.stop()
         self._run(S.HOMING, self._up_steps() + [HOME_STEP], self._enter_idle)
 
-    # ------------------------------------------------------------------ ① 叫器械
+    # ------------------------------------------------------------------ 叫器械
     def _find_in_zone(self, spec, zone):
         cands = [d for d in self.perc.insts if d.spec is spec and d.zone == zone]
         return max(cands, key=lambda d: d.conf) if cands else None
 
     def _start_fetch(self, spec):
-        # 雙重確認：① 語音解析出的器械 ② 相機在「盤」中看到同一種器械 → 兩者都符合才動作
+        # 雙重確認：(1) 語音解析出的器械 (2) 相機在「盤」中看到同一種器械 → 兩者都符合才動作
         if spec.yolo is None:
-            self.log(f"① 語音符合「{spec.zh}」，但影像模型沒有這個類別 → 不動作", "warn")
+            self.log(f"語音符合「{spec.zh}」，但影像模型沒有這個類別 → 不動作", "warn")
             self._say("not_trained", name=spec.zh)
             return
         det = self._find_in_zone(spec, TRAY_ZONE)
         if det is None:
-            self.log(f"① 語音符合「{spec.zh}」，但相機在盤中沒看到 → 不動作", "warn")
+            self.log(f"語音符合「{spec.zh}」，但相機在盤中沒看到 → 不動作", "warn")
             self._say("not_found", name=spec.zh)
             return
         self.cur_spec = spec
@@ -2303,7 +2322,7 @@ class FlowController:
         yaw = 0.0 if det.angle is None else self.geo.img_angle_to_mm(
             det.center_px[0], det.center_px[1], det.angle, self.perc.w, self.perc.h)
         has_head = det.has_head
-        self.log(f"① 語音＋影像皆符合「{spec.zh}」（信心 {det.conf:.2f}）：位置 ({x:.0f}, {y:.0f}) mm，"
+        self.log(f"語音＋影像皆符合「{spec.zh}」（信心 {det.conf:.2f}）：位置 ({x:.0f}, {y:.0f}) mm，"
                  f"yaw {yaw:+.0f}°", "ok")
         self.pick, self.held_has_head = (x, y, yaw), has_head
         steps = [("move", x, y, Z_SAFE, yaw, V_FAST), ("move", x, y, Z_PICK, yaw, V_PICK),
@@ -2328,7 +2347,7 @@ class FlowController:
         self._set_state(S.WAIT_HAND, self.cur_spec.zh if self.cur_spec else "")
         self.t_remind = self.now
 
-    # ------------------------------------------------------------------ ② 接器械
+    # ------------------------------------------------------------------ 接器械
     def _wait_hand_hint(self):
         if not self.perc.hands:
             return "看不到手：請把手伸進遞交區"
@@ -2490,7 +2509,7 @@ class FlowController:
         self._run(S.HANDOFF, [("grip", False), ("move", rx, ry, rz, None, V_RETREAT), HOME_STEP],
                   self._enter_idle, self.cur_spec.zh if self.cur_spec else "")
 
-    # ------------------------------------------------------------------ ④ 手離開畫面
+    # ------------------------------------------------------------------ 手離開畫面
     def _tick_hand_lost(self):
         h = self._nearest_hand(self.target_px)
         d = self.back_persist.update(h is not None, self.now)
@@ -2523,7 +2542,7 @@ class FlowController:
         self.neutral.offer(self._inst_name(), self._mm2px(*NEUTRAL_DROP_MM), self.now)
         self._run(S.HOMING, [HOME_STEP], self._enter_idle)
 
-    # ------------------------------------------------------------------ ③ 取消
+    # ------------------------------------------------------------------ 取消
     def _cancel(self, redirect=None):
         self.stats["canceled"] += 1
         self.pending_spec = redirect
@@ -2549,7 +2568,7 @@ class FlowController:
         steps.append(HOME_STEP)
         self._run(S.CANCELING, steps, self._enter_idle)
 
-    # ------------------------------------------------------------------ ⑥A 拿走醫師手上的器械
+    # ------------------------------------------------------------------ 拿走醫師手上的器械
     def _start_takeback(self):
         hands = self.perc.hands
         if not hands:
@@ -2618,7 +2637,7 @@ class FlowController:
         steps += [("move", rx, ry, rz, None, V_RETREAT), HOME_STEP]
         self._run(S.TB_ABORT, steps, self._enter_idle)
 
-    # ------------------------------------------------------------------ ⑥B 空檔收中立區
+    # ------------------------------------------------------------------ 空檔收中立區
     def _tick_idle(self):
         if not self.neutral_auto or self.now - self.t_state < 1.0:
             return
@@ -2636,7 +2655,7 @@ class FlowController:
         self.pick = (x, y, yaw)
         self.cur_spec = det.spec
         ux, uy = USED_DROP_MM
-        self.log(f"⑥B 中立區有放下的{INST_ZH.get(det.name, det.name)}，空檔收到已使用區", "info")
+        self.log(f"中立區有放下的{INST_ZH.get(det.name, det.name)}，空檔收到已使用區", "info")
         steps = self._up_steps(V_FAST) + [
             ("move", x, y, Z_SAFE, yaw, V_FAST), ("move", x, y, Z_PICK, yaw, V_PICK), ("grip", True, det.name),
             ("move", x, y, Z_SAFE, yaw, V_PICK), ("move", ux, uy, Z_SAFE, None, V_FAST),
@@ -2797,7 +2816,7 @@ def run_selftest():
     check(f"梯形（三角形）速度：100 mm 用時 {tt:.3f} s ≈ 2√(L/a) = {2 * math.sqrt(100 / A_MAX):.3f} s",
           abs(tt - 2 * math.sqrt(100 / A_MAX)) < 0.01 and abs(arm.x - 100) < 1e-6)
 
-    print("== 4. ①② 叫器械 → 接器械 ==")
+    print("== 4. 叫器械 → 接器械 ==")
     s = _Sim()
     s.insts = [_mk_inst("scissors", (150, 300))]
     s.voice("剪刀")
@@ -2816,7 +2835,7 @@ def run_selftest():
     check("握住 0.5 秒 → 器械交給您", s.until_state(S.HANDOFF, 2.0) and s.sp.said[-1] == "器械交給您")
     check("開爪、退回待命", s.until_state(S.IDLE, 10) and s.arm.holding is None and s.flow.stats["handed"] == 1)
 
-    print("== 5. ③ 取消 / 不是，要 XX ==")
+    print("== 5. 取消 / 不是，要 XX ==")
     s = _Sim()
     s.insts = [_mk_inst("scissors", (150, 300))]
     s.voice("剪刀")
@@ -2841,7 +2860,7 @@ def run_selftest():
     s.voice("剪刀")
     check("遞交途中叫別的器械 → 提示要說「不是，要…」", s.flow.state == S.WAIT_HAND and "不是" in s.sp.said[-1])
 
-    print("== 6. ④ 手離開畫面 ==")
+    print("== 6. 手離開畫面 ==")
     s = _Sim()
     s.insts = [_mk_inst("scissors", (150, 300))]
     s.voice("剪刀")
@@ -2860,7 +2879,7 @@ def run_selftest():
     check("「器械已放置於中立區」→ 待命",
           s.until_state(S.IDLE, 15) and "器械已放置於中立區" in s.sp.said and s.flow.stats["neutral"] == 1)
 
-    print("== 7. ⑤ 強制鬆手 ==")
+    print("== 7. 強制鬆手 ==")
     s = _Sim()
     s.insts = [_mk_inst("scissors", (150, 300))]
     s.voice("剪刀")
@@ -2873,7 +2892,7 @@ def run_selftest():
     check("確認握住時踩兩下 →「即將放手」", s.flow.state == S.FORCE and s.sp.said[-1] == "即將放手")
     check("鬆開夾爪 → 待命", s.until_state(S.IDLE, 10) and s.arm.holding is None and s.flow.stats["forced"] == 1)
 
-    print("== 8. ⑥A 拿走醫師手上的器械 ==")
+    print("== 8. 拿走醫師手上的器械 ==")
     s = _Sim()
     s.hands = [_mk_hand((640, 360), fist=True)]
     s.insts = [_mk_inst("scissors", (650, 365))]
@@ -2891,7 +2910,7 @@ def run_selftest():
     check("5 秒沒鬆手 → 鬆爪「請再試一次」", s.until_state(S.TB_ABORT, 6.0) and s.sp.said[-1] == "請再試一次")
     check("回待命", s.until_state(S.IDLE, 10) and s.arm.holding is None)
 
-    print("== 9. ⑥B 空檔收中立區 / ① 銳器 ==")
+    print("== 9. 空檔收中立區 / 銳器 ==")
     s = _Sim(auto_collect=True)
     s.insts = [_mk_inst("scissors", (1100, 150))]
     s.hands = [_mk_hand((1080, 160), fist=True)]
@@ -3009,6 +3028,15 @@ class App(_TkBase):
         self.mock_yolo_frame = None
         self.mouse, self.mouse_down, self.mock_angle = None, False, 90.0
         self.disp_scale, self.video_area, self.photo = 1.0, (800, 450), None
+        self._layout_ready = False
+        f28 = load_cjk_font(28)
+
+        def _w(z):
+            try:
+                return int(f28.getlength(z))
+            except Exception:  # noqa: BLE001
+                return 28 * len(z)
+        self._detail_x = 14 + max(_w(z) for z in STATE_ZH.values()) + 24   # 依最長的狀態名稱決定，位置固定不跳
         self.fonts = {s: load_cjk_font(s) for s in (18, 22, 28, 72)}
         self.rec_phase, self._rec_active, self._release_job = "待命", False, None
         self.last_voice = None
@@ -3039,6 +3067,7 @@ class App(_TkBase):
         self.t_panel = 0.0
         self._last_cfg = {}
         self.after(300, self._auto_load_weight)
+        self.after(3000, self._lock_layout)
         self.after(15, self.loop)
 
     # ---------------------------------------------------------------- 基本
@@ -3105,7 +3134,7 @@ class App(_TkBase):
 
     def _build_ui(self):
         self.status_var = tk.StringVar(value="啟動中 ...")
-        tk.Label(self, textvariable=self.status_var, bg="#007acc", fg="white", anchor="w",
+        tk.Label(self, textvariable=self.status_var, bg="#007acc", fg="white", anchor="w", width=1,
                  font=(FONT_FAMILY, self.fs(9)), padx=8).pack(fill="x", side="bottom")
         root = ttk.Frame(self, padding=8)
         root.pack(fill="both", expand=True)
@@ -3120,7 +3149,7 @@ class App(_TkBase):
         left.rowconfigure(0, weight=1)
         self.video_box = tk.Frame(left, bg="black")
         self.video_box.grid(row=0, column=0, sticky="nsew")
-        self.video_box.bind("<Configure>", lambda e: setattr(self, "video_area", (max(e.width, 1), max(e.height, 1))))
+        self.video_box.bind("<Configure>", self._on_video_resize)
         self.video = tk.Label(self.video_box, bg="black", bd=0)
         self.video.place(relx=0.5, rely=0.5, anchor="center")
         self.video.bind("<Motion>", lambda e: setattr(self, "mouse", (e.x, e.y)))
@@ -3157,14 +3186,14 @@ class App(_TkBase):
 
         f = self._card(right, "流程狀態", "#ffd54f")
         self.state_var, self.detail_var, self.info_var = tk.StringVar(), tk.StringVar(), tk.StringVar()
-        self.state_lbl = self._label(f, self.state_var, 15, "#ffd54f", True)
+        self.state_lbl = self._label(f, self.state_var, 15, "#ffd54f", True, lines=1)
         self._label(f, self.detail_var, 10, lines=2)
         self.progress_var = tk.DoubleVar(value=0.0)
         ttk.Progressbar(f, style="Flow.Horizontal.TProgressbar", maximum=1.0,
                         variable=self.progress_var).pack(fill="x", pady=4)
         self._label(f, self.info_var, 9, DIM, lines=3)
 
-        f = self._card(right, "⌨ 空白鍵 / 🎤 語音", "#29b6f6")
+        f = self._card(right, "空白鍵 / 語音", "#29b6f6")
         row = tk.Frame(f, bg=PANEL)
         row.pack(fill="x")
         self.pedal_var = tk.StringVar(value="空白鍵：待命")
@@ -3191,9 +3220,9 @@ class App(_TkBase):
                   font=(FONT_FAMILY, self.fs(10), "bold")).pack(side="left")
         ttk.Button(row, text="解除急停", command=lambda: self.flow.reset_estop(), takefocus=0).pack(side="left", padx=6)
         self.auto_collect_var = tk.BooleanVar(value=NEUTRAL_AUTO_COLLECT)
-        ttk.Checkbutton(row, text="⑥B 自動收中立區", variable=self.auto_collect_var, takefocus=0).pack(side="left")
+        ttk.Checkbutton(row, text="自動收中立區", variable=self.auto_collect_var, takefocus=0).pack(side="left")
 
-        f = self._card(right, "📋 紀錄", "#ebcb8b")
+        f = self._card(right, "紀錄", "#ebcb8b")
         self.log_box = tk.Text(f, bg="#1b2128", fg=FG, height=12, wrap="word", relief="flat",
                                font=(FONT_FAMILY, self.fs(9)), takefocus=0)
         self.log_box.pack(fill="both", expand=True)
@@ -3308,7 +3337,7 @@ class App(_TkBase):
             self.cmd_var.set("未辨識到語音，請再說一次")
             self.cmd_lbl.config(fg="#ffb74d")
         elif cmd is not None and cmd.kind in ("none", "ambiguous"):
-            self.cmd_var.set("✖ 未有符合器械" + ("（同時聽到多種器械）" if cmd.kind == "ambiguous" else ""))
+            self.cmd_var.set("未有符合器械" + ("（同時聽到多種器械）" if cmd.kind == "ambiguous" else ""))
             self.cmd_lbl.config(fg="#ef5350")
         elif cmd is not None:
             self.cmd_var.set(f"→ {cmd.describe()}")
@@ -3521,7 +3550,7 @@ class App(_TkBase):
         st = self.flow.status()
         cv2.rectangle(frame, (0, h - 64), (w, h), (25, 25, 25), -1)
         texts.append((14, h - 58, st["zh"], (255, 213, 79), 28))
-        texts.append((14 + 28 * len(st["zh"]) + 30, h - 50, st["detail"][:70], (230, 230, 230), 18))
+        texts.append((self._detail_x, h - 50, st["detail"][:60], (230, 230, 230), 18))   # 固定 x，不隨狀態名稱長短左右跳
         if st["big"]:
             texts.append((w // 2 - 60, 60, st["big"], (255, 82, 82), 72))
         if self.flow.state == S.ESTOP:
@@ -3535,6 +3564,26 @@ class App(_TkBase):
         for tx, ty, t, rgb, size in texts:
             draw.text((tx, ty), t, font=self.fonts[size], fill=rgb, stroke_width=2, stroke_fill=(0, 0, 0))
         self._show(img)
+
+    def _lock_layout(self):
+        """啟動 3 秒後把視窗大小固定成目前的樣子。
+        Tk 視窗預設會跟著內容「想要的大小」自動伸縮（例如狀態列文字變長），鎖住後只有使用者拖曳才會改變"""
+        try:
+            if not self.fullscreen:
+                self.geometry(f"{self.winfo_width()}x{self.winfo_height()}")
+        except tk.TclError:
+            pass
+        self._layout_ready = True
+
+    def _on_video_resize(self, e):
+        """影像區大小改變。差不到 8 像素就忽略，避免版面微調時影像跟著一直縮放、跳動"""
+        new = (max(e.width, 1), max(e.height, 1))
+        old = self.video_area
+        if abs(new[0] - old[0]) < 8 and abs(new[1] - old[1]) < 8:
+            return
+        self.video_area = new
+        if self._layout_ready:                   # 啟動後才記錄，方便找出畫面跳動的原因
+            self.log(f"影像區大小改變：{old[0]}×{old[1]} → {new[0]}×{new[1]}", "info")
 
     def _show(self, img):
         fw, fh = img.size
