@@ -187,6 +187,8 @@ CAMERA_INDEX = 0
 FRAME_W, FRAME_H = 1280, 720
 MIRROR_DEFAULT = True            # ※ Homography 校正時的鏡像設定必須和執行時相同
 MAX_HANDS = 2
+HAND_RATE_WIN_SEC = 1.0          # 手旁顯示的「偵測率」：最近這麼多秒內，同一位置有偵測到手的畫面比例
+HAND_RATE_MATCH_PX = 150         # 掌心在這個距離內就算「同一隻手」（不靠左右手標籤：戴手套時左右手常猜錯、會跳來跳去）
 PERCEPTION_STALE_SEC = 0.6       # 超過這麼久沒有新影像 → 視為看不到手（避免拿舊畫面當真）
 # 模擬資料（Mock）只在命令列明確要求時才使用，main() 依參數設定：
 #   --mock-hand：攝影機打不開時，改用滑鼠當掌心
@@ -297,6 +299,8 @@ ZH2EN["器械"] = "instrument"
 # ---- 1-4 器械關鍵點（沿用程式 B）----
 WEIGHT_FILE = "best_s.pt"
 YOLO_CONF_DEFAULT = 0.5
+YOLO_CONF_OPTIONS = [(0.3, "寬鬆（不易漏、易誤認）"), (0.4, "偏寬鬆"), (0.5, "標準（預設）"), (0.6, "偏嚴格"),
+                     (0.7, "嚴格（少誤認、易漏）"), (0.8, "很嚴格")]   # 介面「conf」下拉選單：(數值, 說明)
 YOLO_IMGSZ_DEFAULT = "1280"
 KPT_VIS_TH = 0.5
 INST_STALE_SEC = 1.5
@@ -318,6 +322,8 @@ POS_TOL_RATIO = 0.12
 ANG_TOL = 8.0
 PALM_POLY_IDS = [0, 1, 5, 9, 13, 17]
 SMOOTH_DEFAULT = 0.6
+SMOOTH_OPTIONS = [(0.0, "關閉（最即時、會抖）"), (0.3, "低"), (0.6, "中（預設）"), (0.8, "高"),
+                  (1.0, "最穩（跟手較慢）")]          # 介面「平滑」下拉選單：(數值, 說明)
 TASK_MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/"
                   "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task")
 TASK_MODEL_PATH = os.path.join(HERE, "hand_landmarker.task")
@@ -508,6 +514,9 @@ ESPEAK_PITCH = 50            # 0~99
 BG, PANEL, FG, DIM, ACCENT = "#1e1e1e", "#252526", "#d4d4d4", "#808080", "#4fc3f7"
 HAND_COLORS = {"Left": "#66bb6a", "Right": "#ffa726", "Mock": "#ef5350"}
 FONT_FAMILY = "Microsoft JhengHei" if sys.platform == "win32" else "Noto Sans CJK TC"
+# 勾選框圖示：放 icons/check_on.png（勾選）、icons/check_off.png（未勾）就用你的圖；沒有就用程式畫的藍底白勾
+CHECK_ICON_DIR = os.path.join(HERE, "icons")
+CHECK_ICON_SIZE = 16          # 圖示邊長（像素，會跟著介面縮放）
 
 
 # =============================================================================
@@ -2007,8 +2016,8 @@ class HandDetector:
         self.mp = mp
         if hasattr(mp, "solutions") and hasattr(mp.solutions, "hands"):
             self.hands = mp.solutions.hands.Hands(static_image_mode=False, max_num_hands=MAX_HANDS,
-                                                  model_complexity=1, min_detection_confidence=0.8,
-                                                  min_tracking_confidence=0.7)
+                                                  model_complexity=1, min_detection_confidence=0.7,
+                                                  min_tracking_confidence=0.6)
             self.mode = "solutions"
             return
         if not os.path.exists(TASK_MODEL_PATH):
@@ -2031,13 +2040,14 @@ class HandDetector:
             res = self.hands.process(rgb)
             if res.multi_hand_landmarks:
                 for lm, hd in zip(res.multi_hand_landmarks, res.multi_handedness):
-                    out.append((hd.classification[0].label, [(p.x, p.y, p.z) for p in lm.landmark]))
+                    c0 = hd.classification[0]          # score：左右手判斷信心（0.5～1；MediaPipe 不提供「是不是手」的分數）
+                    out.append((c0.label, [(p.x, p.y, p.z) for p in lm.landmark], float(c0.score)))
         else:
             ts = max(int((time.time() - self.t0) * 1000), self.last_ts + 1)
             self.last_ts = ts
             res = self.landmarker.detect_for_video(self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb), ts)
             for lm, hd in zip(res.hand_landmarks, res.handedness):
-                out.append((hd[0].category_name, [(p.x, p.y, p.z) for p in lm]))
+                out.append((hd[0].category_name, [(p.x, p.y, p.z) for p in lm], float(hd[0].score)))
         return out
 
     def close(self):
@@ -2097,7 +2107,7 @@ class CaptureWorker(threading.Thread):
             hands = self.detector.detect(frame) if self.detector is not None else []
             if mirror:      # 鏡像後 MediaPipe 的左右手會相反 → 對調標籤（程式 B 實測）
                 swap = {"Left": "Right", "Right": "Left"}
-                hands = [(swap.get(l, l), pts) for l, pts in hands]
+                hands = [(swap.get(l, l), pts, sc) for l, pts, sc in hands]
             now = time.time()
             with self.lock:
                 self.yolo_frame = (frame.copy(), now, mirror)
@@ -2193,6 +2203,8 @@ class HandObs:
     gesture: object                  # "fist" / "open" / None
     zone: str
     hukou_px: object = None
+    score: object = None             # MediaPipe 左右手判斷信心（0.5～1）；Mock 為 None
+    det_rate: float = 1.0            # 最近 HAND_RATE_WIN_SEC 秒，這個位置有偵測到手的畫面比例
 
     @property
     def state_text(self):
@@ -2272,6 +2284,21 @@ class PerceptionBuilder:
 
     def __init__(self):
         self.filters, self.ang_filters, self.stabs = {}, {}, {}
+        self.rate_hist = deque()                  # 每一幀：(時間, [這幀所有手的掌心])，用來算偵測率
+
+    def _record_rate(self, t, centers):
+        """記下這一幀偵測到哪些掌心（沒偵測到手的幀也要記，偵測率才算得出來）"""
+        self.rate_hist.append((t, [np.asarray(c, dtype=float) for c in centers]))
+        while self.rate_hist and self.rate_hist[0][0] < t - HAND_RATE_WIN_SEC:
+            self.rate_hist.popleft()
+
+    def _det_rate(self, c):
+        """最近幾幀中，掌心 c 附近有偵測到手的比例"""
+        if not self.rate_hist:
+            return 1.0
+        c = np.asarray(c, dtype=float)
+        hit = sum(1 for _, cs in self.rate_hist if any(float(np.linalg.norm(x - c)) < HAND_RATE_MATCH_PX for x in cs))
+        return hit / len(self.rate_hist)
 
     def _forget_missing(self, labels):
         for d in (self.filters, self.ang_filters, self.stabs):
@@ -2282,9 +2309,12 @@ class PerceptionBuilder:
     def build(self, t, w, h, hands_raw, dets, mirror, flip_side=False, check_side=True,
               smooth=SMOOTH_DEFAULT, inst_mock=False):
         cutoff = 5.0 - 4.7 * smooth
-        self._forget_missing({l for l, _ in hands_raw})
+        self._forget_missing({hr[0] for hr in hands_raw})
+        self._record_rate(t, [palm_center_polygon([(x * w, y * h) for x, y, _ in hr[1]]) for hr in hands_raw])
         hands = []
-        for label, lms in hands_raw:
+        for hr in hands_raw:
+            label, lms = hr[0], hr[1]
+            score = hr[2] if len(hr) > 2 else None
             pts = [(x * w, y * h) for x, y, _ in lms]
             p3 = np.array([(x * w, y * h, z * w) for x, y, z in lms], dtype=float)
             raw_c = palm_center_polygon(pts)
@@ -2305,13 +2335,15 @@ class PerceptionBuilder:
                                  hull_px=hull, palm_len=pa["palm_len"], angle=angle, checks=pa["checks"],
                                  open_reason=pa["open_reason"], stable=stable, progress=progress,
                                  ready=bool(valid and stable), gesture=classify_grip_gesture(p3),
-                                 zone=zone_of(c[0] / w, c[1] / h), hukou_px=pa["hukou"]))
+                                 zone=zone_of(c[0] / w, c[1] / h), hukou_px=pa["hukou"],
+                                 score=score, det_rate=self._det_rate(raw_c)))
         insts = [inst_obs_from_det(d, w, h) for d in dets]
         return Perception.from_hands(t, w, h, hands, insts, inst_mock=inst_mock)
 
     def build_mock(self, t, w, h, mouse_px, pressed, angle, dets, inst_mock=False):
         """攝影機打不開：滑鼠 = 掌心；按住左鍵 = 手握住（凸包變大、手勢 fist）"""
         hands = []
+        self._record_rate(t, [] if mouse_px is None else [mouse_px])
         if mouse_px is None:
             self._forget_missing(set())
         else:
@@ -2321,7 +2353,8 @@ class PerceptionBuilder:
             hands.append(HandObs(label="Mock", center_px=c, pts_px=None,
                                  hull_px=circle_poly(c, 80.0 if pressed else 18.0), palm_len=120.0, angle=angle,
                                  checks=checks, open_reason="OK", stable=stable, progress=progress,
-                                 ready=stable, gesture="fist" if pressed else "open", zone=zone_of(c[0] / w, c[1] / h)))
+                                 ready=stable, gesture="fist" if pressed else "open", zone=zone_of(c[0] / w, c[1] / h),
+                                 det_rate=self._det_rate(c)))
         insts = [inst_obs_from_det(d, w, h) for d in dets]
         return Perception.from_hands(t, w, h, hands, insts, inst_mock=inst_mock, hand_mock=True)
 
@@ -4410,6 +4443,30 @@ def run_selftest():
     check("手一直看得到且握著 → 5 秒後鬆爪「請再試一次」（照舊）",
           s.until_state(S.TB_ABORT, 6.0) and s.sp.said[-1] == "請再試一次")
 
+    print("== 手部偵測率與左右手信心 ==")
+    pb = PerceptionBuilder()
+    for i in range(10):                                   # 一幀有、一幀沒有 → 偵測率約 50%
+        pc = pb.build_mock(100.0 + i / 30, FRAME_W, FRAME_H, (640, 360) if i % 2 else None, False, 90.0, [])
+    check(f"時有時無（隔幀才偵測到）→ 偵測率約 50%（{pc.hands[0].det_rate:.0%}）", abs(pc.hands[0].det_rate - 0.5) < 0.11)
+    pb = PerceptionBuilder()
+    for i in range(10):
+        pc = pb.build_mock(200.0 + i / 30, FRAME_W, FRAME_H, (640, 360), False, 90.0, [])
+    check("每幀都偵測到 → 偵測率 100%，模擬手沒有左右手分數", pc.hands[0].det_rate == 1.0 and pc.hands[0].score is None)
+    # 一隻張開的右手（正規化座標）：手腕在下、手指朝上
+    base = [(0.50, 0.80), (0.44, 0.76), (0.40, 0.71), (0.37, 0.66), (0.34, 0.62), (0.45, 0.60), (0.45, 0.52),
+            (0.45, 0.47), (0.45, 0.43), (0.50, 0.59), (0.50, 0.50), (0.50, 0.45), (0.50, 0.40), (0.55, 0.60),
+            (0.55, 0.52), (0.55, 0.47), (0.55, 0.43), (0.59, 0.62), (0.60, 0.56), (0.60, 0.52), (0.61, 0.48)]
+    lms = [(x, y, 0.0) for x, y in base]
+    pb = PerceptionBuilder()
+    pc = pb.build(300.0, FRAME_W, FRAME_H, [("Right", lms, 0.62)], [], mirror=False)
+    check("MediaPipe 的左右手分數會帶到畫面資料（0.62）", len(pc.hands_all) == 1 and abs(pc.hands_all[0].score - 0.62) < 1e-9)
+    pc = pb.build(300.1, FRAME_W, FRAME_H, [("Right", lms)], [], mirror=False)
+    check("舊格式（沒有分數）也能用", len(pc.hands_all) == 1 and pc.hands_all[0].score is None)
+    pb.build(300.2, FRAME_W, FRAME_H, [], [], mirror=False)
+    pc = pb.build(300.3, FRAME_W, FRAME_H, [("Left", lms, 0.55)], [], mirror=False)
+    check(f"左右手標籤跳動不影響偵測率（同一位置算同一隻手）→ 3/4 = {pc.hands_all[0].det_rate:.0%}",
+          abs(pc.hands_all[0].det_rate - 0.75) < 1e-9)
+
     n_ok = sum(1 for _, ok in results if ok)
     print(f"\n結果：{n_ok}/{len(results)} 通過")
     return n_ok == len(results)
@@ -4522,6 +4579,39 @@ class App(_TkBase):
         self.after(15, self.loop)
 
     # ---------------------------------------------------------------- 基本
+    def _check_icon(self, name, size, checked):
+        """讀 icons/<name>.png（縮成 size×size）；沒有檔案就畫：未勾 = 灰框，勾選 = 藍底白勾"""
+        path = os.path.join(CHECK_ICON_DIR, name + ".png")
+        if os.path.exists(path):
+            try:
+                return Image.open(path).convert("RGBA").resize((size, size), Image.LANCZOS)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"勾選框圖示讀取失敗（{path}）：{e}，改用預設圖示", "warn")
+        k = 4                                    # 先畫 4 倍大再縮小 → 邊緣平滑
+        n = size * k
+        im = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+        d = ImageDraw.Draw(im)
+        r, w = 3 * k, max(k, n // 10)
+        if checked:
+            d.rounded_rectangle((0, 0, n - 1, n - 1), radius=r, fill=ACCENT)
+            d.line([(n * 0.22, n * 0.52), (n * 0.42, n * 0.72), (n * 0.78, n * 0.30)],
+                   fill="white", width=w, joint="curve")
+        else:
+            d.rounded_rectangle((w // 2, w // 2, n - 1 - w // 2, n - 1 - w // 2), radius=r,
+                                fill="#3c3c3c", outline=DIM, width=w)
+        return im.resize((size, size), Image.LANCZOS)
+
+    def _build_check_icons(self, s):
+        """把 clam 主題的 ✗ 勾選框換成圖片（self 保留圖片參照，否則會被回收變空白）"""
+        size = self.fs(CHECK_ICON_SIZE)
+        self._chk_imgs = [ImageTk.PhotoImage(self._check_icon(n, size, c), master=self)
+                          for n, c in (("check_off", False), ("check_on", True))]
+        off, on = self._chk_imgs
+        s.element_create("ImgCheck.indicator", "image", off, ("selected", on), border=0, sticky="", padding=(0, 0, self.fs(5), 0))
+        s.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
+            ("ImgCheck.indicator", {"side": "left", "sticky": ""}),
+            ("Checkbutton.label", {"side": "left", "sticky": "nswe"})]})])
+
     def fs(self, size):
         return max(8, int(round(size * self.ui_scale)))
 
@@ -4559,6 +4649,7 @@ class App(_TkBase):
         s.configure("TLabel", background=BG, foreground=FG)
         s.configure("TCheckbutton", background=BG, foreground=FG)
         s.map("TCheckbutton", background=[("active", BG)])
+        self._build_check_icons(s)
         s.configure("TButton", background="#3c3c3c", foreground=FG, borderwidth=0)
         s.map("TButton", background=[("active", "#505050")])
         s.configure("TCombobox", fieldbackground="#3c3c3c", background="#3c3c3c", foreground=FG, arrowcolor=FG)
@@ -4618,12 +4709,12 @@ class App(_TkBase):
         for text, var in (("鏡像", self.mirror_var), ("檢查掌心朝向", self.side_var), ("掌心/手背反轉", self.flip_var)):
             ttk.Checkbutton(c1, text=text, variable=var, takefocus=0).pack(side="left", padx=(0, 8))
         ttk.Label(c1, text="平滑").pack(side="left")
-        ttk.Scale(c1, from_=0.0, to=1.0, variable=self.smooth_var, length=100, takefocus=0).pack(side="left", padx=(4, 12))
+        self._value_combo(c1, self.smooth_var, SMOOTH_OPTIONS, 16).pack(side="left", padx=(4, 12))
         self.inst_on = tk.BooleanVar(value=True)
         ttk.Checkbutton(c1, text="器械辨識", variable=self.inst_on, takefocus=0).pack(side="left")
         ttk.Label(c1, text="conf").pack(side="left", padx=(8, 2))
         self.inst_conf = tk.DoubleVar(value=YOLO_CONF_DEFAULT)
-        ttk.Scale(c1, from_=0.05, to=0.95, variable=self.inst_conf, length=80, takefocus=0).pack(side="left")
+        self._value_combo(c1, self.inst_conf, YOLO_CONF_OPTIONS, 20).pack(side="left")
         ttk.Label(c1, text="imgsz").pack(side="left", padx=(8, 2))
         self.inst_imgsz = tk.StringVar(value=YOLO_IMGSZ_DEFAULT)
         ttk.Combobox(c1, textvariable=self.inst_imgsz, values=["640", "960", "1280"], state="readonly",
@@ -4723,6 +4814,20 @@ class App(_TkBase):
         self.bind_all("<KeyPress-q>", lambda e: None if self._is_entry(e.widget) else self._rotate_mock(5))
         self.bind_all("<KeyPress-e>", lambda e: None if self._is_entry(e.widget) else self._rotate_mock(-5))
         self.bind_all("<F11>", lambda e: self.toggle_fullscreen())
+
+    def _value_combo(self, parent, var, options, width):
+        """數值下拉選單：顯示「0.50 標準（預設）」，選了就寫回 var（DoubleVar，其他程式照常 var.get()）"""
+        labels = [f"{v:.2f} {t}" for v, t in options]
+        cur = min(options, key=lambda o: abs(o[0] - var.get()))     # 預設值不在選項裡 → 顯示最接近的
+        text = tk.StringVar(value=labels[options.index(cur)])
+        var.set(cur[0])
+        box = ttk.Combobox(parent, textvariable=text, values=labels, state="readonly", width=width, takefocus=0)
+
+        def picked(_e=None):
+            var.set(options[labels.index(text.get())][0])
+            self.focus_set()                    # 焦點還給主視窗，空白鍵（腳踏）才能馬上用
+        box.bind("<<ComboboxSelected>>", picked)
+        return box
 
     @staticmethod
     def _is_entry(w):
@@ -5303,6 +5408,11 @@ class App(_TkBase):
             cv2.arrowedLine(frame, c, (int(c[0] + L * math.cos(a)), int(c[1] - L * math.sin(a))), ring, 3, tipLength=0.25)
             g = {"fist": "握拳", "open": "張開"}.get(hd.gesture, "")
             texts.append((c[0] + 28, c[1] + 22, f"{hd.state_text} {g}", bgr2rgb(ring), 18))
+            # 偵測率與左右手信心（文字顏色：綠 ≥ 90% 穩定、黃 ≥ 60% 偶爾掉、紅 < 60% 時有時無）
+            rate = float(hd.det_rate)
+            rc = (0, 200, 0) if rate >= 0.9 else ((0, 210, 255) if rate >= 0.6 else (60, 60, 240))
+            extra = "（模擬）" if hd.score is None else f"｜左右手 {hd.score:.2f}"
+            texts.append((c[0] + 28, c[1] + 44, f"偵測 {rate * 100:.0f}%{extra}", bgr2rgb(rc), 18))
 
         # 手臂（模擬）
         x, y, z, yaw = self.arm.pose()
