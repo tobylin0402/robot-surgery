@@ -29,3 +29,15 @@ runs/
 # ===== 環境變數／金鑰（絕對不能上傳）=====
 .env
 tts_cache/
+
+# 模型權重（太大，不上傳）
+models/
+
+# 執行時產生的語音紀錄
+voice_*.csv
+
+# 個人測試腳本
+lang_check.py
+
+# 區域設定暫存狀態
+zone_presets/.last
