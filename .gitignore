@@ -41,3 +41,6 @@ lang_check.py
 
 # 區域設定暫存狀態
 zone_presets/.last
+
+# 執行紀錄
+logs/

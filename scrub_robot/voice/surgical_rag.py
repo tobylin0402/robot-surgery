@@ -34,7 +34,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+from scrub_robot.config import HERE
 
 # ---------------- 設定（可用環境變數覆蓋）----------------
 SOP_DIR = os.getenv("RAG_SOP_DIR", os.path.join(HERE, "sop"))

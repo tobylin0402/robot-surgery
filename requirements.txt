@@ -1,0 +1,14 @@
+torch
+torchvision
+ultralytics>=8.4
+opencv-python
+mediapipe
+numpy
+pillow
+faster-whisper
+SpeechRecognition
+PyAudio
+edge-tts
+huggingface_hub
+nvidia-cublas-cu12; sys_platform == "linux" and platform_machine == "x86_64"
+nvidia-cudnn-cu12==9.*; sys_platform == "linux" and platform_machine == "x86_64"
